@@ -139,6 +139,19 @@
     width:auto; border-radius:22px; padding:0 16px; font-size:12.5px;
     letter-spacing:.06em; text-transform:uppercase; font-weight:600; gap:6px;
   }
+  .icon-btn.active{
+    background:var(--accent); border-color:var(--accent-dim); color:#fff;
+  }
+
+  #resize-hint{
+    position:fixed; left:50%; top:calc(18px + env(safe-area-inset-top));
+    transform:translateX(-50%);
+    background:rgba(22,23,26,.85); border:1px solid var(--panel-line);
+    color:var(--paper); font-size:12px; letter-spacing:.02em;
+    padding:8px 16px; border-radius:20px; z-index:12;
+    display:none; backdrop-filter:blur(6px); white-space:nowrap;
+  }
+  #resize-hint.visible{ display:block; }
 
   #status{
     position:fixed; top:0; left:0; right:0;
@@ -194,6 +207,8 @@
   <button id="close-btn" title="Choose a different image">&#10005;</button>
 </div>
 
+<div id="resize-hint">Pinch to scale &middot; drag with one finger to move</div>
+
 <div id="hud">
   <div class="row">
     <span id="opacity-label">Opacity <span id="opacity-value">50%</span></span>
@@ -202,6 +217,10 @@
   <div class="row">
     <button class="icon-btn wide" id="flip-btn">&#8635; Flip camera</button>
     <button class="icon-btn wide" id="mirror-btn">&#8596; Mirror image</button>
+  </div>
+  <div class="row">
+    <button class="icon-btn wide" id="resize-btn">&#10021; Resize mode</button>
+    <button class="icon-btn wide" id="reset-transform-btn">&#8635; Reset size</button>
   </div>
 </div>
 
@@ -239,6 +258,9 @@
   const flipBtn           = document.getElementById('flip-btn');
   const mirrorBtn         = document.getElementById('mirror-btn');
   const closeBtn          = document.getElementById('close-btn');
+  const resizeBtn         = document.getElementById('resize-btn');
+  const resetTransformBtn = document.getElementById('reset-transform-btn');
+  const resizeHint        = document.getElementById('resize-hint');
 
   const wakeDot           = document.getElementById('wake-dot');
   const wakeText          = document.getElementById('wake-text');
@@ -252,6 +274,103 @@
   let mirrored = false;
   let wakeLock = null;
   let noSleepVideo = null; // fallback for browsers without Wake Lock API
+
+  // ---------- Resize (pinch to scale / drag to pan) ----------
+  let resizeMode = false;
+  let scale = 1, minScale = 0.2, maxScale = 6;
+  let tx = 0, ty = 0; // translation in px
+
+  let gesture = null; // holds in-progress touch/pointer gesture state
+  const activePointers = new Map(); // pointerId -> {x, y}
+
+  function applyOverlayTransform(){
+    const mirror = mirrored ? ' scaleX(-1)' : '';
+    overlay.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})${mirror}`;
+  }
+
+  function setResizeMode(on){
+    resizeMode = on;
+    resizeBtn.classList.toggle('active', on);
+    resizeHint.classList.toggle('visible', on);
+    overlay.style.pointerEvents = on ? 'auto' : 'none';
+    stage.style.touchAction = on ? 'none' : 'auto';
+  }
+
+  resizeBtn.addEventListener('click', () => setResizeMode(!resizeMode));
+
+  resetTransformBtn.addEventListener('click', () => {
+    scale = 1; tx = 0; ty = 0;
+    applyOverlayTransform();
+  });
+
+  function pointerDist(a, b){
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  }
+  function pointerMid(a, b){
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  }
+
+  overlay.addEventListener('pointerdown', (e) => {
+    if (!resizeMode) return;
+    overlay.setPointerCapture(e.pointerId);
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointers.size === 1){
+      gesture = { type:'pan', startTx: tx, startTy: ty, start: {...activePointers.values().next().value} };
+    } else if (activePointers.size === 2){
+      const pts = Array.from(activePointers.values());
+      gesture = {
+        type:'pinch',
+        startDist: pointerDist(pts[0], pts[1]),
+        startScale: scale,
+        startMid: pointerMid(pts[0], pts[1]),
+        startTx: tx, startTy: ty
+      };
+    }
+  });
+
+  overlay.addEventListener('pointermove', (e) => {
+    if (!resizeMode || !activePointers.has(e.pointerId)) return;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (!gesture) return;
+
+    if (gesture.type === 'pan' && activePointers.size === 1){
+      const cur = activePointers.get(e.pointerId);
+      tx = gesture.startTx + (cur.x - gesture.start.x);
+      ty = gesture.startTy + (cur.y - gesture.start.y);
+      applyOverlayTransform();
+    } else if (gesture.type === 'pinch' && activePointers.size === 2){
+      const pts = Array.from(activePointers.values());
+      const dist = pointerDist(pts[0], pts[1]);
+      const factor = dist / (gesture.startDist || dist);
+      scale = Math.min(maxScale, Math.max(minScale, gesture.startScale * factor));
+      applyOverlayTransform();
+    }
+  });
+
+  function endPointer(e){
+    activePointers.delete(e.pointerId);
+    if (activePointers.size === 1){
+      const remaining = activePointers.values().next().value;
+      gesture = { type:'pan', startTx: tx, startTy: ty, start: {...remaining} };
+    } else if (activePointers.size === 0){
+      gesture = null;
+    }
+  }
+  overlay.addEventListener('pointerup', endPointer);
+  overlay.addEventListener('pointercancel', endPointer);
+  overlay.addEventListener('pointerleave', (e) => {
+    if (e.pointerType === 'mouse') endPointer(e);
+  });
+
+  // Desktop trackpad/mouse-wheel zoom while in resize mode
+  overlay.addEventListener('wheel', (e) => {
+    if (!resizeMode) return;
+    e.preventDefault();
+    const delta = -e.deltaY * 0.0025;
+    scale = Math.min(maxScale, Math.max(minScale, scale * (1 + delta)));
+    applyOverlayTransform();
+  }, { passive:false });
 
   // ---------- Image upload ----------
   uploadBtn.addEventListener('click', () => fileInput.click());
@@ -360,7 +479,8 @@
 
   mirrorBtn.addEventListener('click', () => {
     mirrored = !mirrored;
-    overlay.style.transform = mirrored ? 'scaleX(-1)' : 'none';
+    mirrorBtn.classList.toggle('active', mirrored);
+    applyOverlayTransform();
   });
 
   // ---------- Opacity slider ----------
@@ -383,6 +503,12 @@
     fileInput.value = '';
     landing.style.display = 'flex';
     landingError.style.display = 'none';
+
+    // reset overlay transform state for the next image
+    scale = 1; tx = 0; ty = 0; mirrored = false;
+    setResizeMode(false);
+    mirrorBtn.classList.remove('active');
+    applyOverlayTransform();
   });
 
   // ---------- Wake Lock (keep screen on) ----------
